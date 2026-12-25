@@ -1,0 +1,66 @@
+name: usage
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  usage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Somar o gasto do mês
+        env:
+          BILLING_TOKEN: ${{ secrets.BILLING_TOKEN }}
+          GH_USER: ${{ github.repository_owner }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, datetime, urllib.request
+
+          user, token = os.environ["GH_USER"], os.environ["BILLING_TOKEN"]
+          now = datetime.datetime.now(datetime.timezone.utc)
+
+          def get(path):
+              req = urllib.request.Request("https://api.github.com" + path, headers={
+                  "Authorization": "Bearer " + token,
+                  "Accept": "application/vnd.github+json"})
+              with urllib.request.urlopen(req) as r:
+                  return json.load(r)
+
+          # Repositórios públicos não descontam dos US$ 12
+          public, page = set(), 1
+          while True:
+              repos = get(f"/users/{user}/repos?per_page=100&page={page}")
+              public |= {r["name"] for r in repos}
+              if len(repos) < 100:
+                  break
+              page += 1
+
+          data = get(f"/users/{user}/settings/billing/usage?year={now.year}&month={now.month}")
+          daily = [0.0] * now.day
+          for item in data["usageItems"]:
+              if item["product"].lower() != "actions" or "minute" not in item["unitType"].lower():
+                  continue
+              if (item.get("repositoryName") or "").split("/")[-1] in public:
+                  continue
+              day = int(item["date"][8:10])
+              if day <= now.day:
+                  daily[day - 1] += item["grossAmount"]
+
+          with open("usage.json", "w") as f:
+              json.dump({"month": now.strftime("%Y-%m"),
+                         "used": round(sum(daily), 2),
+                         "daily": [round(v, 3) for v in daily],
+                         "at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}, f)
+          EOF
+      - name: Publicar usage.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add usage.json
+          git commit -m "usage" || exit 0
+          git push
